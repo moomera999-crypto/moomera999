@@ -1,0 +1,96 @@
+{
+  "open_trades": [
+    {
+      "id": "trade-1797094800000",
+      "alertId": "alert-1797094800000",
+      "symbol": "ZEC/USDT",
+      "signal": "SHORT",
+      "status": "ACTIVE",
+      "entry": 730.4,
+      "initialStopLoss": 740.877,
+      "effectiveStopLoss": 740.877,
+      "tp1": 714.6846,
+      "tp2": 704.2076,
+      "tp3": 688.4922,
+      "score": 90,
+      "macroTrend": "BEARISH",
+      "positionSizing": {
+        "accountBalanceUsdt": 1000,
+        "riskPerTradePct": 1,
+        "riskUsd": 10,
+        "positionSizeZec": 0.9545,
+        "positionValueUsdt": 697.17
+      },
+      "openedAt": "2026-12-12T17:00:00.000Z",
+      "updatedAt": "2026-12-12T17:00:00.000Z",
+      "closedAt": null,
+      "exitPrice": null,
+      "realizedR": null,
+      "notes": [
+        "Opened @ 730.40 (0.95 ZEC)"
+      ]
+    }
+  ],
+  "closed_trades": [],
+  "alerts": [
+    {
+      "id": "alert-1797094800000",
+      "symbol": "ZEC/USDT",
+      "timeframe": "15m",
+      "signal": "SHORT",
+      "entry": 730.4,
+      "tp1": 714.6846,
+      "tp2": 704.2076,
+      "tp3": 688.4922,
+      "stopLoss": 740.877,
+      "score": 90,
+      "confidence": 90,
+      "macroTrend": "BEARISH",
+      "riskRewardRatio": "1:1.5 / 1:2.5 / 1:4.0",
+      "confluenceChecklist": [
+        {
+          "label": "توافق الاتجاه (4H & 1H)",
+          "points": 30,
+          "maxPoints": 30,
+          "met": true
+        },
+        {
+          "label": "سيولة وفوليوم (RVOL 0.51x)",
+          "points": 15,
+          "maxPoints": 20,
+          "met": false
+        },
+        {
+          "label": "منطقة Order Block / FVG / Sweep",
+          "points": 23,
+          "maxPoints": 25,
+          "met": true
+        },
+        {
+          "label": "زخم RSI/MACD + ADX (31.8)",
+          "points": 22,
+          "maxPoints": 25,
+          "met": true
+        }
+      ],
+      "positionSizing": {
+        "accountBalanceUsdt": 1000,
+        "riskPerTradePct": 1,
+        "riskUsd": 10,
+        "positionSizeZec": 0.9545,
+        "positionValueUsdt": 697.17
+      },
+      "reason": "صفقة بيع مؤسسية عند 730.40 بحجم 0.95 ZEC ومخاطرة $10.00 قرب منطقة العرض.",
+      "candleTimestamp": 1797094800000,
+      "sentAt": "2026-12-12T17:15:04.000Z",
+      "rsiAtSignal": 35.42,
+      "atrAtSignal": 4.3654,
+      "adxAtSignal": 31.77,
+      "rvolAtSignal": 0.51,
+      "h1Trend": "BEARISH",
+      "source": "bot_scan",
+      "telegramForwarded": true
+    }
+  ],
+  "updated_at": "2026-12-12T19:08:01.481Z"
+}
