@@ -1,28 +1,97 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
   Bell,
+  Clock,
   Code2,
+  Crown,
   LayoutDashboard,
+  Lock,
   Menu,
   RefreshCw,
+  ShieldAlert,
+  Wallet,
   X,
 } from 'lucide-react';
 import { ActiveTradeCard } from './components/ActiveTradeCard';
 import { AlertsPanel } from './components/AlertsPanel';
+import { BehaviorIntelligencePanel } from './components/BehaviorIntelligencePanel';
 import { BotWebhookView } from './components/BotWebhookView';
+import { FastScalpWorkbench } from './components/FastScalpWorkbench';
 import { IndicatorMatrix } from './components/IndicatorMatrix';
+import { ShadowQualityStrip } from './components/ShadowQualityStrip';
 import { ZecChartSuite } from './components/ZecChartSuite';
+import { ZecRadarPanel } from './components/ZecRadarPanel';
+import { useAuth } from './context/AuthContext';
+import { formatRemainingCountdown, type PlanId } from './lib/validation';
+import { AboutPage } from './pages/AboutPage';
+import { AdminPage } from './pages/AdminPage';
+import { AuthSubscriptionPage } from './pages/AuthSubscriptionPage';
+import { ContactPage } from './pages/ContactPage';
+import { DepositPage } from './pages/DepositPage';
+import { LandingPage } from './pages/LandingPage';
+import { PrivacyPage } from './pages/PrivacyPage';
+import { ProfilePage } from './pages/ProfilePage';
+import { PublicLayout, type AppRoute } from './pages/PublicLayout';
+import { VipPage } from './pages/VipPage';
 import type {
   DashboardPayload,
+  SignalDirection,
   TelegramAlert,
   Timeframe,
+  TradeMode,
 } from './types/trading';
 
 type NavSection = 'overview' | 'indicators' | 'alerts' | 'webhook';
 
+function parseRouteFromPath(pathname: string): AppRoute {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/dashboard') return 'dashboard';
+  if (clean === '/about') return 'about';
+  if (clean === '/profile') return 'profile';
+  if (clean === '/vip') return 'vip';
+  if (clean === '/deposit') return 'deposit';
+  if (clean === '/admin') return 'admin';
+  if (clean === '/auth' || clean === '/login' || clean === '/signup' || clean === '/pricing') {
+    return 'auth';
+  }
+  if (clean === '/privacy') return 'privacy';
+  if (clean === '/contact') return 'contact';
+  return 'index';
+}
+
+function pathForRoute(route: AppRoute): string {
+  if (route === 'index') return '/';
+  return `/${route}`;
+}
+
 export default function App() {
+  const { user, profile, subscription, access, authReady } = useAuth();
+  const [route, setRoute] = useState<AppRoute>(() =>
+    typeof window !== 'undefined' ? parseRouteFromPath(window.location.pathname) : 'index'
+  );
+  const [selectedSignupPlan, setSelectedSignupPlan] = useState<PlanId | undefined>(undefined);
+
+  const navigate = useCallback((next: AppRoute, options?: { plan?: PlanId }) => {
+    setSelectedSignupPlan(options?.plan);
+    setRoute(next);
+    if (typeof window !== 'undefined') {
+      const targetPath = pathForRoute(next);
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
+      window.scrollTo({ top: 0 });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(parseRouteFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -32,6 +101,29 @@ export default function App() {
   const [selectedAlert, setSelectedAlert] = useState<TelegramAlert | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [updatingTradeMode, setUpdatingTradeMode] = useState(false);
+  const [telegramPulse, setTelegramPulse] = useState<{
+    active: boolean;
+    signal: SignalDirection | null;
+  }>({ active: false, signal: null });
+  const seenTelegramIdRef = useRef<string | null>(null);
+  const pulseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const triggerTelegramPulse = useCallback((signal: SignalDirection | null) => {
+    if (pulseTimeoutRef.current) {
+      clearTimeout(pulseTimeoutRef.current);
+    }
+    setTelegramPulse({ active: true, signal });
+    pulseTimeoutRef.current = setTimeout(() => {
+      setTelegramPulse({ active: false, signal: null });
+    }, 15_000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimeoutRef.current) clearTimeout(pulseTimeoutRef.current);
+    };
+  }, []);
 
   const loadDashboard = useCallback(async (isManual = false) => {
     if (isManual) setRefreshing(true);
@@ -50,18 +142,51 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (route !== 'dashboard' || !authReady || !access.hasAccess) return;
     loadDashboard(false);
-  }, [loadDashboard]);
+  }, [access.hasAccess, authReady, loadDashboard, route]);
 
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (route !== 'dashboard' || !authReady || !access.hasAccess || !autoRefresh) return;
     const timer = setInterval(() => {
       loadDashboard(false);
     }, 15000);
     return () => clearInterval(timer);
-  }, [autoRefresh, loadDashboard]);
+  }, [access.hasAccess, authReady, autoRefresh, loadDashboard, route]);
+
+  const activeBaseScore =
+    (data?.botStatus.tradeMode ?? 'FAST') === 'FAST'
+      ? (data?.botStatus.fastMinScore ?? 70)
+      : 88;
+
+  useEffect(() => {
+    if (!data) return;
+    const latestVerified = data.alerts.find(
+      (a) => a.telegramForwarded && a.score >= (a.adaptiveMinScore ?? activeBaseScore)
+    );
+    if (!latestVerified) {
+      if (seenTelegramIdRef.current === null) {
+        seenTelegramIdRef.current = '__NONE__';
+      }
+      return;
+    }
+    const isInitialLoad = seenTelegramIdRef.current === null;
+    const isFreshDispatch =
+      Date.now() - Date.parse(latestVerified.sentAt) <= 30_000;
+    if (
+      (isInitialLoad && isFreshDispatch) ||
+      (!isInitialLoad && seenTelegramIdRef.current !== latestVerified.id)
+    ) {
+      triggerTelegramPulse(latestVerified.signal);
+    }
+    seenTelegramIdRef.current = latestVerified.id;
+  }, [data, triggerTelegramPulse, activeBaseScore]);
 
   const handleAlertCreated = (newAlert: TelegramAlert) => {
+    if (newAlert.telegramForwarded && newAlert.score >= (newAlert.adaptiveMinScore ?? activeBaseScore)) {
+      seenTelegramIdRef.current = newAlert.id;
+      triggerTelegramPulse(newAlert.signal);
+    }
     setData((prev) => {
       if (!prev) return prev;
       return {
@@ -88,6 +213,67 @@ export default function App() {
     }
   };
 
+  const handleToggleTradeMode = async (requestedMode?: TradeMode) => {
+    const currentMode: TradeMode = data?.botStatus.tradeMode ?? 'FAST';
+    const nextMode: TradeMode =
+      requestedMode ?? (currentMode === 'FAST' ? 'STRICT' : 'FAST');
+    if (updatingTradeMode || (requestedMode && requestedMode === currentMode)) {
+      return;
+    }
+    setUpdatingTradeMode(true);
+    try {
+      const res = await fetch('/api/bot/mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: nextMode }),
+      });
+      if (res.ok) {
+        const nextStatus = await res.json();
+        setData((prev) => (prev ? { ...prev, botStatus: nextStatus } : prev));
+        loadDashboard(false);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setUpdatingTradeMode(false);
+    }
+  };
+
+  const handleSaveFastConfig = async (config: { fastMinScore: number; fastRiskPct: number }) => {
+    const res = await fetch('/api/bot/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: data?.botStatus.tradeMode ?? 'FAST',
+        fastMinScore: config.fastMinScore,
+        fastRiskPct: config.fastRiskPct,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error('Failed to save Fast Scalp settings');
+    }
+    const nextStatus = await res.json();
+    setData((prev) => (prev ? { ...prev, botStatus: nextStatus } : prev));
+    await loadDashboard(false);
+  };
+
+  const handleForceScan = async (): Promise<{ confirmed: boolean; note: string } | null> => {
+    const res = await fetch('/api/bot/scan-now', { method: 'POST' });
+    const json = await res.json();
+    if (!res.ok) {
+      throw new Error(json.error || 'Live scan failed');
+    }
+    if (json.alert) {
+      handleAlertCreated(json.alert as TelegramAlert);
+    } else {
+      await loadDashboard(false);
+    }
+    return {
+      confirmed: Boolean(json.confirmed),
+      note: String(json.note ?? json.botStatus?.lastScanNote ?? ''),
+    };
+  };
+
   const navItems: { id: NavSection; label: string; icon: React.ReactNode }[] = [
     { id: 'overview', label: 'Trading Desk', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'indicators', label: 'SMC & MTF Matrix', icon: <BarChart3 className="w-4 h-4" /> },
@@ -100,7 +286,9 @@ export default function App() {
       ? data.m15
       : timeframe === '1h'
         ? data.h1
-        : data.h4
+        : timeframe === '4h'
+          ? data.h4
+          : data.d1
     : null;
 
   const c15 = data?.m15.latestClosed;
@@ -137,9 +325,13 @@ export default function App() {
   const renderSidebarContent = () => (
     <div className="flex flex-col h-full">
       <div className="h-14 px-5 flex items-center justify-between border-b border-slate-800/80">
-        <span className="font-[family-name:var(--font-display)] text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
+        <button
+          type="button"
+          onClick={() => navigate('index')}
+          className="font-[family-name:var(--font-display)] text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 cursor-pointer hover:text-amber-300 transition-colors"
+        >
           ZecPulse
-        </span>
+        </button>
         <button
           type="button"
           onClick={() => setMobileMenuOpen(false)}
@@ -179,7 +371,19 @@ export default function App() {
           <div className="font-medium text-slate-300">SMC & Account Context</div>
           <div className="divide-y divide-slate-800/70 font-mono tabular-nums">
             <div className="py-2 flex items-center justify-between gap-2">
-              <span className="text-slate-500 font-sans">4h Macro</span>
+              <span className="text-slate-500 font-sans">Radar State</span>
+              <span className="text-sky-300 text-[11px] font-semibold">
+                {data.zecRadar.opportunityState} (v{data.zecRadar.futuresPlan.version})
+              </span>
+            </div>
+            <div className="py-2 flex items-center justify-between gap-2">
+              <span className="text-slate-500 font-sans">Behavior Regime</span>
+              <span className="text-amber-300 text-[11px]">
+                {data.behaviorIntelligence.regime.replace(/_/g, ' ')}
+              </span>
+            </div>
+            <div className="py-2 flex items-center justify-between gap-2">
+              <span className="text-slate-500 font-sans">4H / 1D Macro</span>
               <span
                 className={
                   data.h4.trendBias === 'BULLISH'
@@ -189,7 +393,29 @@ export default function App() {
                       : 'text-slate-300'
                 }
               >
-                {data.h4.trendBias}
+                {data.h4.trendBias.slice(0, 4)} · {data.d1.trendBias.slice(0, 4)}
+              </span>
+            </div>
+            <div className="py-2 flex items-center justify-between gap-2">
+              <span className="text-slate-500 font-sans">BTC Leader (1h)</span>
+              <span
+                className={
+                  data.marketIntelligence.btcTrend1h === 'BULLISH'
+                    ? 'text-emerald-400'
+                    : data.marketIntelligence.btcTrend1h === 'BEARISH'
+                      ? 'text-rose-400'
+                      : 'text-slate-300'
+                }
+              >
+                {data.marketIntelligence.btcTrend1h} ({data.marketIntelligence.btcChange15mPct >= 0 ? '+' : ''}
+                {data.marketIntelligence.btcChange15mPct}%)
+              </span>
+            </div>
+            <div className="py-2 flex items-center justify-between gap-2">
+              <span className="text-slate-500 font-sans">Volatility Regime</span>
+              <span className="text-slate-200">
+                {data.marketIntelligence.volatilityRegime}
+                {data.marketIntelligence.isSqueeze ? ' · SQUEEZE' : ''}
               </span>
             </div>
             <div className="py-2 flex items-center justify-between gap-2">
@@ -197,22 +423,42 @@ export default function App() {
               <span className="text-amber-300">
                 {data.m15.liquiditySweep.type === 'NONE'
                   ? 'None'
-                  : data.m15.liquiditySweep.type.replace('_SWEEP', '')}
+                  : data.m15.liquiditySweep.type === 'SWEEP_REJECTION'
+                    ? 'Rejection'
+                    : data.m15.liquiditySweep.type.replace('_SWEEP', '')}
               </span>
             </div>
             <div className="py-2 flex items-center justify-between gap-2">
-              <span className="text-slate-500 font-sans">Order Blocks</span>
-              <span className="text-slate-200">{data.m15.orderBlocks.length} active</span>
+              <span className="text-slate-500 font-sans">Win Rate · Risk</span>
+              <span className="text-emerald-400">
+                {data.performance.winRate.toFixed(1)}% · {data.performance.effectiveRiskPct.toFixed(2)}%
+              </span>
             </div>
             <div className="py-2 flex items-center justify-between gap-2">
-              <span className="text-slate-500 font-sans">Win Rate</span>
-              <span className="text-emerald-400">{data.performance.winRate.toFixed(1)}%</span>
+              <span className="text-slate-500 font-sans">Trade Mode</span>
+              <button
+                type="button"
+                onClick={() => handleToggleTradeMode()}
+                disabled={updatingTradeMode}
+                aria-label="Toggle between FAST scalp mode and STRICT institutional mode"
+                className={`cursor-pointer font-mono font-semibold disabled:opacity-60 ${
+                  (data.botStatus.tradeMode ?? 'FAST') === 'FAST'
+                    ? 'text-amber-300'
+                    : 'text-sky-300'
+                }`}
+              >
+                {(data.botStatus.tradeMode ?? 'FAST') === 'FAST'
+                  ? `FAST (${data.botStatus.fastMinScore ?? 70}+)`
+                  : 'STRICT (88+)'}
+              </button>
             </div>
             <div className="py-2 flex items-center justify-between gap-2">
               <span className="text-slate-500 font-sans">Adaptive Gate</span>
               <span
                 className={
-                  data.performance.adaptiveMinScore > 85 ? 'text-amber-300' : 'text-slate-200'
+                  data.performance.adaptiveMinScore > activeBaseScore
+                    ? 'text-amber-300'
+                    : 'text-slate-200'
                 }
               >
                 {data.performance.adaptiveMinScore}/100
@@ -220,7 +466,15 @@ export default function App() {
             </div>
             <div className="py-2 flex items-center justify-between gap-2">
               <span className="text-slate-500 font-sans">Hard Gate</span>
-              <span className={data.hardFilter.passed ? 'text-emerald-400' : 'text-rose-400'}>
+              <span
+                className={`px-1.5 py-0.5 rounded transition-all ${
+                  telegramPulse.active
+                    ? 'dispatch-glow-gate text-emerald-300 border border-emerald-400/70'
+                    : data.hardFilter.passed
+                      ? 'text-emerald-400'
+                      : 'text-rose-400'
+                }`}
+              >
                 {data.hardFilter.passed ? 'OPEN' : 'BLOCKED'}
               </span>
             </div>
@@ -249,10 +503,230 @@ export default function App() {
             {data.botStatus.lastScanNote}
           </div>
           <div className="text-[11px] text-slate-500">Feed: {data.ticker.source}</div>
+
+          <div className="pt-3 border-t border-slate-800/70 space-y-2">
+            {user && (
+              <div className="space-y-1">
+                <div className="text-[11px] text-slate-300 truncate">
+                  {profile?.displayName || user.email}
+                  {subscription ? ` · ${subscription.planId}` : ''}
+                </div>
+                {(access.mode === 'TRIAL' || access.mode === 'VIP') && (
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                    <span className="inline-flex items-center gap-1 text-slate-400 font-sans">
+                      <Clock className="w-3 h-3 text-amber-400" />
+                      {access.mode === 'VIP' ? 'VIP' : 'Trial'}
+                    </span>
+                    <span className={access.mode === 'VIP' ? 'text-emerald-400' : 'text-amber-300'}>
+                      {formatRemainingCountdown(access.remainingMs)}
+                    </span>
+                  </div>
+                )}
+                {access.mode === 'ADMIN' && (
+                  <div className="text-[11px] font-mono text-amber-300">ADMIN ACCESS</div>
+                )}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-400">
+              <button
+                type="button"
+                onClick={() => navigate('index')}
+                className="hover:text-amber-300 cursor-pointer"
+              >
+                Home
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('profile')}
+                className="hover:text-amber-300 cursor-pointer"
+              >
+                Profile
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('vip')}
+                className="hover:text-amber-300 cursor-pointer"
+              >
+                VIP
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('deposit')}
+                className="hover:text-amber-300 cursor-pointer"
+              >
+                Deposit
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('contact')}
+                className="hover:text-amber-300 cursor-pointer"
+              >
+                Contact
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('privacy')}
+                className="hover:text-amber-300 cursor-pointer"
+              >
+                Privacy
+              </button>
+              {access.isFirebaseAdmin && (
+                <button
+                  type="button"
+                  onClick={() => navigate('admin')}
+                  className="text-amber-300 hover:text-amber-200 cursor-pointer"
+                >
+                  Admin
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>
   );
+
+  if (route !== 'dashboard') {
+    return (
+      <PublicLayout currentRoute={route} onNavigate={navigate}>
+        {route === 'index' && <LandingPage onNavigate={navigate} />}
+        {route === 'about' && <AboutPage onNavigate={navigate} />}
+        {route === 'auth' && (
+          <AuthSubscriptionPage initialPlan={selectedSignupPlan} onNavigate={navigate} />
+        )}
+        {route === 'profile' && <ProfilePage onNavigate={navigate} />}
+        {route === 'vip' && <VipPage onNavigate={navigate} />}
+        {route === 'deposit' && <DepositPage onNavigate={navigate} />}
+        {route === 'admin' && <AdminPage onNavigate={navigate} />}
+        {route === 'privacy' && <PrivacyPage onNavigate={navigate} />}
+        {route === 'contact' && <ContactPage onNavigate={navigate} />}
+      </PublicLayout>
+    );
+  }
+
+  // 24-Hour Free Trial / VIP / Account Access Gate on /dashboard
+  if (!authReady) {
+    return (
+      <PublicLayout currentRoute="dashboard" onNavigate={navigate}>
+        <div className="max-w-[760px] mx-auto px-4 py-24 text-center text-sm text-slate-400">
+          جارٍ التحقق من صلاحية الدخول للوحة التداول...
+        </div>
+      </PublicLayout>
+    );
+  }
+
+  if (!user) {
+    return (
+      <PublicLayout currentRoute="dashboard" onNavigate={navigate}>
+        <div className="max-w-[560px] mx-auto px-4 py-20">
+          <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-8 text-center space-y-5">
+            <div className="w-12 h-12 mx-auto rounded-lg bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-300">
+              <Lock className="w-6 h-6" />
+            </div>
+            <div className="space-y-2">
+              <h1 className="text-2xl font-bold text-slate-50">سجّل دخولك لفتح لوحة التداول</h1>
+              <p className="text-sm text-slate-400 leading-relaxed">
+                يحصل كل عضو جديد على أول 24 ساعة تجربة مجانية كاملة لجميع أدوات ZecPulse فور
+                التسجيل، وبعد انتهاء التجربة يمكنك الترقية إلى إحدى باقات VIP.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('auth')}
+                className="px-5 py-2.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold transition-colors cursor-pointer"
+              >
+                دخول / إنشاء حساب مجاني (24 ساعة)
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('vip')}
+                className="px-5 py-2.5 rounded-md border border-slate-700 hover:border-slate-500 text-slate-200 text-sm font-medium transition-colors cursor-pointer"
+              >
+                استعراض باقات VIP
+              </button>
+            </div>
+          </div>
+        </div>
+      </PublicLayout>
+    );
+  }
+
+  if (!access.hasAccess) {
+    const isBanned = access.mode === 'BANNED';
+    return (
+      <PublicLayout currentRoute="dashboard" onNavigate={navigate}>
+        <div className="max-w-[600px] mx-auto px-4 py-20">
+          <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-8 text-center space-y-5">
+            <div
+              className={`w-12 h-12 mx-auto rounded-lg border flex items-center justify-center ${
+                isBanned
+                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                  : 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+              }`}
+            >
+              {isBanned ? <ShieldAlert className="w-6 h-6" /> : <Clock className="w-6 h-6" />}
+            </div>
+            <div className="space-y-2">
+              <h1 className="text-2xl font-bold text-slate-50">
+                {isBanned ? 'تم إيقاف هذا الحساب مؤقتاً' : 'انتهت الفترة المجانية (24 ساعة)'}
+              </h1>
+              <p className="text-sm text-slate-400 leading-relaxed">
+                {isBanned
+                  ? 'تم تقييد الوصول إلى لوحة التداول لهذا الحساب. يرجى التواصل مع الإدارة عبر صفحة تواصل معنا لمراجعة حالة حسابك.'
+                  : 'شكراً لتجربة ZecPulse خلال أول 24 ساعة. لمتابعة الدخول إلى لوحة التداول السريع وتنبيهات السوق الحية، يرجى تفعيل اشتراك VIP.'}
+              </p>
+            </div>
+            {!isBanned && (
+              <div className="bg-[#0B0F17] border border-slate-800 rounded-md px-4 py-3 inline-flex items-center gap-3 text-xs">
+                <span className="text-slate-400">رصيد المحفظة الحالي:</span>
+                <span dir="ltr" className="font-mono font-semibold text-slate-100">
+                  ${(profile?.walletBalanceUsd ?? 0).toFixed(2)}
+                </span>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              {!isBanned ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => navigate('vip')}
+                    className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold transition-colors cursor-pointer"
+                  >
+                    <Crown className="w-4 h-4" />
+                    اشترك في VIP الآن
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('deposit')}
+                    className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-md border border-slate-700 hover:border-slate-500 text-slate-200 text-sm font-medium transition-colors cursor-pointer"
+                  >
+                    <Wallet className="w-4 h-4" />
+                    إيداع رصيد
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => navigate('contact')}
+                  className="px-5 py-2.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  تواصل مع الإدارة
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => navigate('profile')}
+                className="px-5 py-2.5 rounded-md border border-slate-800 hover:border-slate-600 text-slate-300 text-sm font-medium transition-colors cursor-pointer"
+              >
+                الملف الشخصي
+              </button>
+            </div>
+          </div>
+        </div>
+      </PublicLayout>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex">
@@ -289,8 +763,12 @@ export default function App() {
               {data && (
                 <>
                   <span className="text-slate-600 hidden md:inline" aria-hidden="true">·</span>
-                  <span className="text-xs font-mono tabular-nums text-slate-400 hidden md:inline">
-                    4H Macro: {data.h4.trendBias}
+                  <span className="text-xs font-mono tabular-nums text-amber-300 hidden md:inline">
+                    {data.behaviorIntelligence.regime.replace(/_/g, ' ')}
+                  </span>
+                  <span className="text-slate-600 hidden xl:inline" aria-hidden="true">·</span>
+                  <span className="text-xs font-mono tabular-nums text-slate-400 hidden xl:inline">
+                    4H {data.h4.trendBias} / 1D {data.d1.trendBias}
                   </span>
                 </>
               )}
@@ -321,7 +799,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-6">
+        <main className="flex-1 p-3 sm:p-5 pb-20 lg:pb-6 max-w-[1440px] w-full mx-auto space-y-4 sm:space-y-5">
           {error && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-lg px-5 py-4 flex flex-wrap items-center justify-between gap-4">
               <div>
@@ -357,38 +835,41 @@ export default function App() {
 
           {data && activeSnapshot && (
             <>
-              {/* 4-Column KPI Strip */}
+              {/* 4-Column KPI Strip (2x2 compact grid on mobile) */}
               <section
                 aria-label="Institutional ZEC/USDT telemetry metrics"
-                className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4"
+                className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4"
               >
-                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-4">
-                  <div className="flex items-center justify-between text-xs text-slate-400">
-                    <span>ZEC / USDT Spot</span>
+                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-3 sm:p-4">
+                  <div className="flex items-center justify-between gap-1 text-[11px] sm:text-xs text-slate-400">
+                    <span className="truncate">ZEC / USDT</span>
                     <span
-                      className={`font-mono tabular-nums font-medium ${
+                      className={`font-mono tabular-nums font-medium shrink-0 ${
                         data.ticker.priceChangePercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
                       }`}
                     >
                       {data.ticker.priceChangePercent >= 0 ? '+' : ''}
-                      {data.ticker.priceChangePercent.toFixed(2)}% (24h)
+                      {data.ticker.priceChangePercent.toFixed(2)}%
                     </span>
                   </div>
-                  <div className="mt-2 font-mono tabular-nums text-2xl font-bold text-slate-50">
+                  <div className="mt-1.5 font-mono tabular-nums text-xl sm:text-2xl font-bold text-slate-50">
                     ${data.ticker.lastPrice.toFixed(2)}
                   </div>
-                  <div className="mt-2 flex items-center gap-2 text-xs font-mono tabular-nums text-slate-500">
-                    <span>4H {data.h4.trendBias}</span>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
+                    <span>VWAP ${data.marketIntelligence.vwap15m.toFixed(2)}</span>
                     <span aria-hidden="true">·</span>
-                    <span>1H {data.h1.trendBias}</span>
+                    <span>
+                      {data.marketIntelligence.vwapDistancePct >= 0 ? '+' : ''}
+                      {data.marketIntelligence.vwapDistancePct}%
+                    </span>
                   </div>
                 </div>
 
-                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-4">
-                  <div className="flex items-center justify-between text-xs text-slate-400">
-                    <span>ADX (14) & RVOL</span>
+                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-3 sm:p-4">
+                  <div className="flex items-center justify-between gap-1 text-[11px] sm:text-xs text-slate-400">
+                    <span className="truncate">ADX (14)</span>
                     <span
-                      className={`font-medium ${
+                      className={`font-medium truncate ${
                         (adxValue ?? 0) > 22
                           ? 'text-emerald-400'
                           : (adxValue ?? 0) < 20
@@ -399,21 +880,24 @@ export default function App() {
                       {adxStateLabel}
                     </span>
                   </div>
-                  <div className="mt-2 font-mono tabular-nums text-2xl font-bold text-slate-50">
+                  <div className="mt-1.5 font-mono tabular-nums text-xl sm:text-2xl font-bold text-slate-50">
                     {adxValue !== null ? adxValue.toFixed(1) : '—'}
                   </div>
-                  <div className="mt-2 flex items-center gap-2 text-xs font-mono tabular-nums text-slate-500">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
                     <span>RVOL {c15 ? `${c15.volumeRatio.toFixed(2)}x` : '—'}</span>
                     <span aria-hidden="true">·</span>
-                    <span>Gate &gt; 22 ADX</span>
+                    <span>
+                      {data.marketIntelligence.volatilityRegime}
+                      {data.marketIntelligence.isSqueeze ? ' · SQZ' : ''}
+                    </span>
                   </div>
                 </div>
 
-                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-4">
-                  <div className="flex items-center justify-between text-xs text-slate-400">
-                    <span>RSI (14) & Divergence</span>
+                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-3 sm:p-4">
+                  <div className="flex items-center justify-between gap-1 text-[11px] sm:text-xs text-slate-400">
+                    <span className="truncate">RSI (14)</span>
                     <span
-                      className={`font-medium ${
+                      className={`font-medium truncate ${
                         data.m15.divergence === 'BULLISH'
                           ? 'text-emerald-400'
                           : data.m15.divergence === 'BEARISH'
@@ -424,39 +908,44 @@ export default function App() {
                       {data.m15.divergence !== 'NONE' ? `${data.m15.divergence} Div` : rsiLabel}
                     </span>
                   </div>
-                  <div className="mt-2 font-mono tabular-nums text-2xl font-bold text-slate-50">
+                  <div className="mt-1.5 font-mono tabular-nums text-xl sm:text-2xl font-bold text-slate-50">
                     {rsiValue !== null ? rsiValue.toFixed(2) : '—'}
                   </div>
-                  <div className="mt-2 flex items-center gap-2 text-xs font-mono tabular-nums text-slate-500">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
                     <span>1H {c1h?.rsi14?.toFixed(1) ?? '—'}</span>
                     <span aria-hidden="true">·</span>
                     <span>4H {c4h?.rsi14?.toFixed(1) ?? '—'}</span>
                   </div>
                 </div>
 
-                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-4">
-                  <div className="flex items-center justify-between text-xs text-slate-400">
-                    <span>SMC Liquidity & Gate</span>
+                <div className="bg-[#111723] border border-slate-800/90 rounded-lg p-3 sm:p-4">
+                  <div className="flex items-center justify-between gap-1 text-[11px] sm:text-xs text-slate-400">
+                    <span className="truncate">SMC Gate</span>
                     <span
-                      className={`font-medium inline-flex items-center gap-1 ${
-                        data.hardFilter.passed ? 'text-emerald-400' : 'text-rose-400'
+                      className={`font-medium inline-flex items-center gap-1 px-1.5 py-0.5 rounded transition-all shrink-0 ${
+                        telegramPulse.active
+                          ? 'dispatch-glow-gate text-emerald-300 border border-emerald-400/70'
+                          : data.hardFilter.passed
+                            ? 'text-emerald-400'
+                            : 'text-rose-400'
                       }`}
                     >
-                      <Activity className="w-3.5 h-3.5" />
-                      {data.hardFilter.passed ? 'Gate Open' : 'Gate Blocked'}
+                      <Activity className="w-3 h-3" />
+                      {data.hardFilter.passed ? 'Open' : 'Blocked'}
                     </span>
                   </div>
-                  <div className="mt-2 font-mono tabular-nums text-2xl font-bold text-slate-50">
+                  <div className="mt-1.5 font-mono tabular-nums text-xl sm:text-2xl font-bold text-slate-50">
                     {data.m15.orderBlocks.length} OB · {data.m15.fvgs.length} FVG
                   </div>
-                  <div className="mt-2 flex items-center gap-2 text-xs font-mono tabular-nums text-slate-500">
-                    <span>EQH/L {data.m15.liquidityPools.length}</span>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
+                    <span>
+                      {data.marketIntelligence.structure15m === 'CONSOLIDATION'
+                        ? 'RANGE'
+                        : data.marketIntelligence.structure15m.replace('_', ' ')}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span>
-                      Sweep{' '}
-                      {data.m15.liquiditySweep.type === 'NONE'
-                        ? 'None'
-                        : data.m15.liquiditySweep.type.replace('_SWEEP', '')}
+                      BTC {data.marketIntelligence.btcTrend1h}
                     </span>
                   </div>
                 </div>
@@ -468,14 +957,45 @@ export default function App() {
                   activeTrade={data.activeTrade}
                   tradesHistory={data.tradesHistory}
                   performance={data.performance}
+                  marketIntelligence={data.marketIntelligence}
                   livePrice={data.ticker.lastPrice}
                   selectedAlert={selectedAlert}
+                  telegramPulse={telegramPulse}
                   onTradeUpdated={() => loadDashboard(true)}
                 />
               )}
 
               {activeNav === 'overview' && (
                 <>
+                  <FastScalpWorkbench
+                    radar={data.zecRadar}
+                    hardFilter={data.hardFilter}
+                    dataIntegrity={data.dataIntegrity}
+                    activeTrade={data.activeTrade}
+                    performance={data.performance}
+                    botStatus={data.botStatus}
+                    livePrice={data.ticker.lastPrice}
+                    tradeModeUpdating={updatingTradeMode}
+                    onTradeModeChange={(mode) => handleToggleTradeMode(mode)}
+                    onSaveFastConfig={handleSaveFastConfig}
+                    onForceScan={handleForceScan}
+                  />
+
+                  <ShadowQualityStrip refreshSignal={data.updatedAt} />
+
+                  <ZecRadarPanel
+                    radar={data.zecRadar}
+                    tradeMode={data.botStatus.tradeMode ?? 'FAST'}
+                    adaptiveMinScore={data.performance.adaptiveMinScore}
+                    tradeModeUpdating={updatingTradeMode}
+                    onTradeModeChange={(mode) => handleToggleTradeMode(mode)}
+                  />
+
+                  <BehaviorIntelligencePanel
+                    behavior={data.behaviorIntelligence}
+                    ticker={data.ticker}
+                  />
+
                   <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
                     <div className="xl:col-span-8">
                       <ZecChartSuite
@@ -498,6 +1018,7 @@ export default function App() {
                         h4={data.h4}
                         adaptiveMinScore={data.performance.adaptiveMinScore}
                         onAlertCreated={handleAlertCreated}
+                        onScanCompleted={() => loadDashboard(false)}
                       />
                     </div>
                   </div>
@@ -506,18 +1027,35 @@ export default function App() {
                     m15={data.m15}
                     h1={data.h1}
                     h4={data.h4}
+                    d1={data.d1}
                     hardFilter={data.hardFilter}
+                    marketIntelligence={data.marketIntelligence}
+                    telegramPulse={telegramPulse}
                   />
                 </>
               )}
 
               {activeNav === 'indicators' && (
                 <div className="space-y-6">
+                  <ZecRadarPanel
+                    radar={data.zecRadar}
+                    tradeMode={data.botStatus.tradeMode ?? 'FAST'}
+                    adaptiveMinScore={data.performance.adaptiveMinScore}
+                    tradeModeUpdating={updatingTradeMode}
+                    onTradeModeChange={(mode) => handleToggleTradeMode(mode)}
+                  />
+                  <BehaviorIntelligencePanel
+                    behavior={data.behaviorIntelligence}
+                    ticker={data.ticker}
+                  />
                   <IndicatorMatrix
                     m15={data.m15}
                     h1={data.h1}
                     h4={data.h4}
+                    d1={data.d1}
                     hardFilter={data.hardFilter}
+                    marketIntelligence={data.marketIntelligence}
+                    telegramPulse={telegramPulse}
                   />
                   <ZecChartSuite
                     snapshot={activeSnapshot}
@@ -543,6 +1081,7 @@ export default function App() {
                       h4={data.h4}
                       adaptiveMinScore={data.performance.adaptiveMinScore}
                       onAlertCreated={handleAlertCreated}
+                      onScanCompleted={() => loadDashboard(false)}
                     />
                   </div>
                   <div className="xl:col-span-7">
@@ -562,6 +1101,37 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Compact Mobile Bottom Quick Navigation */}
+      <nav
+        aria-label="Mobile quick navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0E131D]/95 backdrop-blur-sm border-t border-slate-800/90 grid grid-cols-4 px-1 py-1"
+      >
+        {navItems.map((item) => {
+          const isActive = activeNav === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveNav(item.id)}
+              className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                isActive ? 'text-amber-400 bg-slate-800/70' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {item.icon}
+              <span className="truncate max-w-full px-1">
+                {item.id === 'overview'
+                  ? 'Desk'
+                  : item.id === 'indicators'
+                    ? 'Matrix'
+                    : item.id === 'alerts'
+                      ? 'Alerts'
+                      : 'Bot'}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

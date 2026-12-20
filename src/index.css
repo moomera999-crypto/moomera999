@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Outfit", system-ui, sans-serif;
-  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-display: "Outfit", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
@@ -35,6 +35,51 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: #334155;
+}
+
+@keyframes dispatchGlowEmerald {
+  0%, 100% {
+    border-color: rgba(16, 185, 129, 0.45);
+    box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.25), 0 0 18px rgba(16, 185, 129, 0.16);
+  }
+  50% {
+    border-color: rgba(52, 211, 153, 0.95);
+    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.55), 0 0 34px rgba(16, 185, 129, 0.42);
+  }
+}
+
+@keyframes dispatchGlowRose {
+  0%, 100% {
+    border-color: rgba(244, 63, 94, 0.45);
+    box-shadow: 0 0 0 1px rgba(244, 63, 94, 0.25), 0 0 18px rgba(244, 63, 94, 0.16);
+  }
+  50% {
+    border-color: rgba(251, 113, 133, 0.95);
+    box-shadow: 0 0 0 1px rgba(251, 113, 133, 0.55), 0 0 34px rgba(244, 63, 94, 0.42);
+  }
+}
+
+@keyframes gateGlowPulse {
+  0%, 100% {
+    box-shadow: 0 0 6px rgba(16, 185, 129, 0.35), 0 0 0 1px rgba(16, 185, 129, 0.4);
+    background-color: rgba(16, 185, 129, 0.1);
+  }
+  50% {
+    box-shadow: 0 0 20px rgba(52, 211, 153, 0.75), 0 0 0 1px rgba(52, 211, 153, 0.85);
+    background-color: rgba(16, 185, 129, 0.24);
+  }
+}
+
+.dispatch-glow-card-emerald {
+  animation: dispatchGlowEmerald 1.6s ease-in-out infinite;
+}
+
+.dispatch-glow-card-rose {
+  animation: dispatchGlowRose 1.6s ease-in-out infinite;
+}
+
+.dispatch-glow-gate {
+  animation: gateGlowPulse 1.4s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

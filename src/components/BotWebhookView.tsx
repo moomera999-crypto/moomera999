@@ -96,9 +96,10 @@ ACCOUNT_BALANCE_USDT = float(os.getenv("ACCOUNT_BALANCE_USDT", "1000.0"))
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "1.0"))
 
 SYMBOL = "ZEC/USDT"
+BTC_SYMBOL = "BTC/USDT"
 CANDLES_LIMIT = 250
-BASE_MIN_SCORE = 85
-MAX_ADAPTIVE_SCORE = 92
+BASE_MIN_SCORE = 88
+MAX_ADAPTIVE_SCORE = 95
 MIN_ADX_HARD_GATE = 22.0
 CANDLE_CLOSE_BUFFER_SEC = 4
 JOURNAL_FILE = Path("trade_journal.json")
@@ -148,14 +149,27 @@ def validate_config() -> None:
         raise EnvironmentError(f"Missing keys in .env: {', '.join(missing)}")
 
 
-def calculate_position_sizing(entry: float, stop_loss: float) -> dict:
-    risk_usd = round(ACCOUNT_BALANCE_USDT * (RISK_PER_TRADE_PCT / 100.0), 2)
+def compute_effective_risk_pct(volatility_regime: str, consecutive_losses: int) -> float:
+    risk_pct = RISK_PER_TRADE_PCT
+    if consecutive_losses == 1:
+        risk_pct = min(risk_pct, 0.75)
+    elif consecutive_losses >= 2:
+        risk_pct = min(risk_pct, 0.5)
+    if volatility_regime == "EXTREME":
+        risk_pct = round(risk_pct * 0.7, 2)
+    return max(0.4, round(risk_pct, 2))
+
+
+def calculate_position_sizing(
+    entry: float, stop_loss: float, risk_pct: float = RISK_PER_TRADE_PCT
+) -> dict:
+    risk_usd = round(ACCOUNT_BALANCE_USDT * (risk_pct / 100.0), 2)
     stop_dist = abs(entry - stop_loss)
     size_zec = round(risk_usd / stop_dist, 4) if stop_dist > 0 else 0.0
     value_usdt = round(size_zec * entry, 2)
     return {
         "account_balance_usdt": ACCOUNT_BALANCE_USDT,
-        "risk_per_trade_pct": RISK_PER_TRADE_PCT,
+        "risk_per_trade_pct": risk_pct,
         "risk_usd": risk_usd,
         "position_size_zec": size_zec,
         "position_value_usdt": value_usdt,
@@ -185,35 +199,59 @@ def save_journal(journal: dict) -> None:
         logger.error("Failed to save trade_journal.json: %s", exc)
 
 
-def compute_performance_and_threshold(journal: dict) -> dict:
+def compute_performance_and_threshold(
+    journal: dict, volatility_regime: str = "NORMAL"
+) -> dict:
     closed = journal.get("closed_trades", [])
     recent = closed[-10:]
     wins = sum(1 for t in recent if t.get("status") in ("CLOSED_TP2", "CLOSED_TP3"))
-    breakevens = sum(1 for t in recent if t.get("status") == "BREAKEVEN_WIN")
-    losses = sum(1 for t in recent if t.get("status") == "STOPPED_OUT")
+    breakevens = sum(
+        1
+        for t in recent
+        if t.get("status") == "BREAKEVEN_WIN"
+        or (t.get("status") == "STOPPED_OUT" and float(t.get("realized_r", 0)) > 0)
+    )
+    losses = sum(
+        1
+        for t in recent
+        if t.get("status") == "STOPPED_OUT" and float(t.get("realized_r", -1)) < 0
+    )
 
     consecutive_losses = 0
     for t in reversed(closed):
-        if t.get("status") == "STOPPED_OUT":
+        if t.get("status") == "STOPPED_OUT" and float(t.get("realized_r", -1)) < 0:
             consecutive_losses += 1
         else:
             break
 
-    recent_5_losses = sum(1 for t in closed[-5:] if t.get("status") == "STOPPED_OUT")
+    recent_5_losses = sum(
+        1
+        for t in closed[-5:]
+        if t.get("status") == "STOPPED_OUT" and float(t.get("realized_r", -1)) < 0
+    )
     adaptive_min_score = BASE_MIN_SCORE
     if consecutive_losses == 1:
-        adaptive_min_score = 87
-    elif consecutive_losses == 2:
         adaptive_min_score = 90
+    elif consecutive_losses == 2:
+        adaptive_min_score = 92
     elif consecutive_losses >= 3:
         adaptive_min_score = MAX_ADAPTIVE_SCORE
     elif recent_5_losses >= 3:
-        adaptive_min_score = 89
+        adaptive_min_score = 91
 
     adaptive_min_score = min(MAX_ADAPTIVE_SCORE, max(BASE_MIN_SCORE, adaptive_min_score))
     decided = wins + losses
     win_rate_pct = round((wins / decided) * 100.0, 1) if decided > 0 else (100.0 if breakevens > 0 else 0.0)
 
+    long_closed = [t for t in closed if t.get("signal") == "LONG" and t.get("status") != "BREAKEVEN_WIN"]
+    long_wins = sum(1 for t in long_closed if t.get("status") in ("CLOSED_TP2", "CLOSED_TP3"))
+    long_win_rate = round((long_wins / len(long_closed)) * 100.0, 1) if long_closed else 0.0
+
+    short_closed = [t for t in closed if t.get("signal") == "SHORT" and t.get("status") != "BREAKEVEN_WIN"]
+    short_wins = sum(1 for t in short_closed if t.get("status") in ("CLOSED_TP2", "CLOSED_TP3"))
+    short_win_rate = round((short_wins / len(short_closed)) * 100.0, 1) if short_closed else 0.0
+
+    effective_risk_pct = compute_effective_risk_pct(volatility_regime, consecutive_losses)
     recent_notes = [
         f"{t.get('signal')} ({t.get('status')}, R={t.get('realized_r', 0)}): {t.get('lesson_applied') or t.get('close_note', '')}"
         for t in closed[-4:]
@@ -224,8 +262,11 @@ def compute_performance_and_threshold(journal: dict) -> dict:
         "losses": losses,
         "breakevens": breakevens,
         "win_rate_pct": win_rate_pct,
+        "long_win_rate": long_win_rate,
+        "short_win_rate": short_win_rate,
         "consecutive_losses": consecutive_losses,
         "adaptive_min_score": adaptive_min_score,
+        "effective_risk_pct": effective_risk_pct,
         "recent_notes": recent_notes,
     }
 
@@ -272,7 +313,7 @@ def fetch_ohlcv_df(
 ) -> pd.DataFrame:
     ohlcv = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
     if not ohlcv or len(ohlcv) < 60:
-        raise ValueError(f"Insufficient candles for {timeframe}")
+        raise ValueError(f"Insufficient candles for {symbol} {timeframe}")
     df = pd.DataFrame(
         ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"]
     )
@@ -382,6 +423,57 @@ def detect_liquidity_sweep(closed_df: pd.DataFrame) -> dict:
     return {"type": "NONE", "swept_level": None}
 
 
+def detect_structure_shift(closed_df: pd.DataFrame, trend_bias: str) -> str:
+    if len(closed_df) < 22:
+        return "CONSOLIDATION"
+    prev_win = closed_df.iloc[-22:-2]
+    last_close = float(closed_df.iloc[-1]["close"])
+    prev_high = float(prev_win["high"].max())
+    prev_low = float(prev_win["low"].min())
+    if last_close > prev_high:
+        return "CHOCH_BULLISH" if trend_bias == "BEARISH" else "BOS_BULLISH"
+    if last_close < prev_low:
+        return "CHOCH_BEARISH" if trend_bias == "BULLISH" else "BOS_BEARISH"
+    return "CONSOLIDATION"
+
+
+def detect_candle_rejection(curr: pd.Series) -> str:
+    o, h, l, c = float(curr["open"]), float(curr["high"]), float(curr["low"]), float(curr["close"])
+    rng = max(1e-6, h - l)
+    body = max(1e-6, abs(c - o))
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+    close_pos = (c - l) / rng
+    if lower_wick >= body * 1.8 and close_pos >= 0.62:
+        return "BULLISH_ABSORPTION"
+    if upper_wick >= body * 1.8 and close_pos <= 0.38:
+        return "BEARISH_REJECTION"
+    return "NEUTRAL"
+
+
+def compute_session_vwap(closed_df: pd.DataFrame) -> float:
+    recent = closed_df.tail(48)
+    typical = (recent["high"] + recent["low"] + recent["close"]) / 3.0
+    vol_sum = float(recent["volume"].sum())
+    if vol_sum <= 0:
+        return round(float(recent.iloc[-1]["close"]), 4)
+    return round(float((typical * recent["volume"]).sum() / vol_sum), 4)
+
+
+def compute_bb_squeeze(closed_df: pd.DataFrame) -> tuple[float, bool]:
+    if len(closed_df) < 25:
+        return 3.0, False
+    rolling_mean = closed_df["close"].rolling(20).mean()
+    rolling_std = closed_df["close"].rolling(20).std(ddof=0)
+    widths = ((4.0 * rolling_std) / rolling_mean.replace(0, pd.NA)) * 100.0
+    valid = widths.dropna()
+    if valid.empty:
+        return 3.0, False
+    curr_width = float(valid.iloc[-1])
+    p25 = float(valid.tail(30).quantile(0.25))
+    return round(curr_width, 2), bool(curr_width <= max(2.1, p25))
+
+
 def detect_rsi_divergence(closed_df: pd.DataFrame) -> dict:
     recent = closed_df.tail(30).reset_index(drop=True)
     if len(recent) < 18:
@@ -415,15 +507,33 @@ def detect_fair_value_gaps(closed_df: pd.DataFrame) -> list[dict]:
 def extract_timeframe_summary(df: pd.DataFrame) -> dict:
     closed_df = df.iloc[:-1].copy()
     curr = closed_df.iloc[-1]
+    prev = closed_df.iloc[-2]
     recent_50 = closed_df.tail(50)
     recent_30 = closed_df.tail(30)
     ema20, ema50, ema200 = float(curr["ema_20"]), float(curr["ema_50"]), float(curr["ema_200"])
     close = float(curr["close"])
+    prev_close = float(prev["close"])
+    atr = float(curr["atr_14"]) if pd.notna(curr["atr_14"]) else max(0.2, close * 0.01)
     trend = "BULLISH" if (ema20 > ema50 and close > ema200) else ("BEARISH" if (ema20 < ema50 and close < ema200) else "NEUTRAL")
+
+    vwap = compute_session_vwap(closed_df)
+    vwap_dist_pct = round(((close - vwap) / vwap) * 100.0, 2) if vwap > 0 else 0.0
+    bb_width_pct, is_squeeze = compute_bb_squeeze(closed_df)
+    atr_pct = round((atr / close) * 100.0, 2) if close > 0 else 1.0
+    if atr_pct >= 2.1:
+        vol_regime = "EXTREME"
+    elif is_squeeze or atr_pct <= 0.55:
+        vol_regime = "COMPRESSION"
+    elif atr_pct >= 1.25:
+        vol_regime = "EXPANSION"
+    else:
+        vol_regime = "NORMAL"
+
     return {
         "candle_timestamp": int(curr["timestamp"]),
         "candle_time_utc": curr["datetime"].strftime("%Y-%m-%d %H:%M UTC"),
         "close": round(close, 4),
+        "change_pct": round(((close - prev_close) / prev_close) * 100.0, 2) if prev_close > 0 else 0.0,
         "rvol": round(float(curr["rvol"]) if pd.notna(curr["rvol"]) else 1.0, 2),
         "adx_14": round(float(curr["adx_14"]) if pd.notna(curr["adx_14"]) else 0.0, 2),
         "rsi_14": round(float(curr["rsi_14"]), 2),
@@ -433,7 +543,15 @@ def extract_timeframe_summary(df: pd.DataFrame) -> dict:
         "macd": round(float(curr["macd"]), 4),
         "macd_signal": round(float(curr["macd_signal"]), 4),
         "macd_hist": round(float(curr["macd_hist"]), 4),
-        "atr_14": round(float(curr["atr_14"]), 4),
+        "atr_14": round(atr, 4),
+        "atr_pct": atr_pct,
+        "vwap": vwap,
+        "vwap_distance_pct": vwap_dist_pct,
+        "bb_width_pct": bb_width_pct,
+        "is_squeeze": is_squeeze,
+        "volatility_regime": vol_regime,
+        "structure_shift": detect_structure_shift(closed_df, trend),
+        "rejection_bias": detect_candle_rejection(curr),
         "swing_high_30": round(float(recent_30["high"].max()), 4),
         "swing_low_30": round(float(recent_30["low"].min()), 4),
         "demand_zone_50": round(float(recent_50["low"].min()), 4),
@@ -447,46 +565,142 @@ def extract_timeframe_summary(df: pd.DataFrame) -> dict:
     }
 
 
-def check_hard_filters(m15: dict, h1: dict, h4: dict) -> tuple[bool, list[str], str]:
+def fetch_btc_context(exchange: ccxt.binance, zec_m15: dict) -> dict:
+    try:
+        btc_15m = extract_timeframe_summary(
+            calculate_indicators(fetch_ohlcv_df(exchange, BTC_SYMBOL, "15m", CANDLES_LIMIT))
+        )
+        btc_1h = extract_timeframe_summary(
+            calculate_indicators(fetch_ohlcv_df(exchange, BTC_SYMBOL, "1h", CANDLES_LIMIT))
+        )
+        spread = round(zec_m15["change_pct"] - btc_15m["change_pct"], 2)
+        if zec_m15["trend_bias"] != "NEUTRAL" and zec_m15["trend_bias"] == btc_1h["trend_bias"]:
+            note = f"Aligned with BTC 1H ({btc_1h['trend_bias']})"
+        elif btc_1h["trend_bias"] == "NEUTRAL":
+            note = "BTC 1H neutral — ZEC isolated structure"
+        else:
+            note = f"Diverging from BTC 1H ({btc_1h['trend_bias']})"
+        return {
+            "btc_price": btc_15m["close"],
+            "btc_change_15m_pct": btc_15m["change_pct"],
+            "btc_trend_15m": btc_15m["trend_bias"],
+            "btc_trend_1h": btc_1h["trend_bias"],
+            "btc_rsi_15m": btc_15m["rsi_14"],
+            "zec_vs_btc_spread_pct": spread,
+            "alignment_note": note,
+        }
+    except Exception as exc:
+        logger.warning("BTC context fallback (%s)", exc)
+        return {
+            "btc_price": 0.0,
+            "btc_change_15m_pct": 0.0,
+            "btc_trend_15m": "NEUTRAL",
+            "btc_trend_1h": "NEUTRAL",
+            "btc_rsi_15m": 50.0,
+            "zec_vs_btc_spread_pct": 0.0,
+            "alignment_note": "BTC telemetry temporarily unavailable",
+        }
+
+
+def check_hard_filters(
+    m15: dict, h1: dict, h4: dict, btc_ctx: dict
+) -> tuple[bool, list[str], str]:
     adx_15 = m15["adx_14"]
     if adx_15 < 20.0:
         return False, [], f"Ranging market (ADX={adx_15} < 20)."
     if adx_15 <= MIN_ADX_HARD_GATE:
         return False, [], f"ADX below gate ({adx_15} <= 22)."
+
     reasons = [f"ADX={adx_15} (>22)"]
-    aligned = m15["trend_bias"] != "NEUTRAL" and m15["trend_bias"] == h1["trend_bias"]
+    aligned_15_1h = m15["trend_bias"] != "NEUTRAL" and m15["trend_bias"] == h1["trend_bias"]
+    full_3tf_aligned = aligned_15_1h and h4["trend_bias"] == m15["trend_bias"]
+    confirmed_sub_align = aligned_15_1h and (
+        h4["trend_bias"] == "NEUTRAL"
+        or m15["liquidity_sweep"]["type"] != "NONE"
+        or m15["structure_shift"].startswith("CHOCH")
+        or m15["structure_shift"].startswith("BOS")
+    )
     div = m15["rsi_divergence"]["type"]
     near_d = abs(m15["close"] - h4["demand_zone_50"]) / h4["demand_zone_50"] <= 0.015
     near_s = abs(m15["close"] - h4["supply_zone_50"]) / h4["supply_zone_50"] <= 0.015
-    strong_div = (div == "BULLISH" and near_d) or (div == "BEARISH" and near_s)
-    if aligned:
-        reasons.append(f"15m/1h aligned ({m15['trend_bias']})")
+    strong_div = ((div == "BULLISH" and near_d) or (div == "BEARISH" and near_s)) and (
+        m15["liquidity_sweep"]["type"] != "NONE" or m15["rejection_bias"] != "NEUTRAL"
+    )
+
+    if full_3tf_aligned:
+        reasons.append(f"Full 3-TF aligned ({m15['trend_bias']})")
+    elif confirmed_sub_align:
+        reasons.append(f"15m/1h aligned ({m15['trend_bias']}) + structure trigger")
     if strong_div:
-        reasons.append(f"{div} divergence at 4H zone")
+        reasons.append(f"{div} divergence + sweep/rejection at 4H zone")
+    if m15["structure_shift"] != "CONSOLIDATION":
+        reasons.append(m15["structure_shift"])
+    if m15["is_squeeze"]:
+        reasons.append(f"BB Squeeze ({m15['bb_width_pct']}%)")
     if m15["liquidity_sweep"]["type"] != "NONE":
         reasons.append(f"Sweep: {m15['liquidity_sweep']['type']}")
-    if not (aligned or strong_div):
-        return False, [], "No 15m/1h alignment or 4H divergence."
+    reasons.append(f"BTC 1H {btc_ctx['btc_trend_1h']} ({btc_ctx['btc_change_15m_pct']:+.2f}%)")
+
+    if not (full_3tf_aligned or confirmed_sub_align or strong_div):
+        return False, [], "No confirmed 3-TF alignment, structure trigger, or 4H divergence."
+
+    vol_or_sweep = (
+        m15["rvol"] >= 1.05
+        or m15["liquidity_sweep"]["type"] != "NONE"
+        or m15["rejection_bias"] != "NEUTRAL"
+    )
+    if not vol_or_sweep:
+        return False, [], f"Low volume ({m15['rvol']}x < 1.05x) without sweep/rejection."
+
+    btc_shock_bull = (
+        m15["trend_bias"] == "BULLISH"
+        and btc_ctx["btc_change_15m_pct"] <= -1.2
+        and m15["liquidity_sweep"]["type"] != "BULLISH_SWEEP"
+    )
+    btc_shock_bear = (
+        m15["trend_bias"] == "BEARISH"
+        and btc_ctx["btc_change_15m_pct"] >= 1.2
+        and m15["liquidity_sweep"]["type"] != "BEARISH_SWEEP"
+    )
+    if btc_shock_bull or btc_shock_bear:
+        return False, [], f"BTC shock guard ({btc_ctx['btc_change_15m_pct']:+.2f}% opposing ZEC)."
+
+    overextended = abs(m15["vwap_distance_pct"]) > 2.6 and (
+        (m15["trend_bias"] == "BULLISH" and m15["vwap_distance_pct"] > 0)
+        or (m15["trend_bias"] == "BEARISH" and m15["vwap_distance_pct"] < 0)
+    )
+    if overextended:
+        return False, [], f"VWAP overextension guard ({m15['vwap_distance_pct']}% from VWAP)."
+
     return True, reasons, ""
 
 
 def analyze_with_gemini(
-    client: genai.Client, m15: dict, h1: dict, h4: dict, filter_reasons: list[str], perf: dict
+    client: genai.Client,
+    m15: dict,
+    h1: dict,
+    h4: dict,
+    btc_ctx: dict,
+    filter_reasons: list[str],
+    perf: dict,
 ) -> InstitutionalTradeDecision:
     atr = m15["atr_14"]
     suggested_long_sl = round(m15["swing_low_30"] - (0.5 * atr), 4)
     suggested_short_sl = round(m15["swing_high_30"] + (0.5 * atr), 4)
-    long_sizing = calculate_position_sizing(m15["close"], suggested_long_sl)
-    short_sizing = calculate_position_sizing(m15["close"], suggested_short_sl)
+    dyn_risk_pct = perf["effective_risk_pct"]
+    long_sizing = calculate_position_sizing(m15["close"], suggested_long_sl, dyn_risk_pct)
+    short_sizing = calculate_position_sizing(m15["close"], suggested_short_sl, dyn_risk_pct)
     adaptive_min = perf["adaptive_min_score"]
 
     payload = {
         "pair": SYMBOL,
         "hard_filter_triggers": filter_reasons,
+        "btc_market_leader": btc_ctx,
         "performance_feedback": perf,
         "risk_management": {
             "account_balance_usdt": ACCOUNT_BALANCE_USDT,
-            "risk_per_trade_pct": RISK_PER_TRADE_PCT,
+            "dynamic_risk_pct": dyn_risk_pct,
+            "volatility_regime": m15["volatility_regime"],
             "long_sl_anchor": suggested_long_sl,
             "short_sl_anchor": suggested_short_sl,
             "long_sizing_estimate": long_sizing,
@@ -498,13 +712,14 @@ def analyze_with_gemini(
     }
 
     system_instruction = (
-        "أنت مدير مخاطر مؤسسي ومحلل SMC محترف لزوج ZEC/USDT مزود بحلقة تعلم ذاتي.\\n"
-        "قيّم الصفقة وفق جدول 100 نقطة: توافق 4H/1H (30 نقطة)، RVOL > 1.3 (20 نقطة)، "
-        "Order Block / FVG / Liquidity Sweep / EQH-EQL (25 نقطة)، RSI/MACD/ADX (25 نقطة).\\n"
-        f"راجع performance_feedback جيداً: الحد الأدنى التكيفي الحالي هو {adaptive_min}/100. "
+        "أنت مدير مخاطر مؤسسي ومحلل SMC محترف لزوج ZEC/USDT مزود بذكاء سياقي للسوق وتعلّم ذاتي.\\n"
+        "قيّم الصفقة وفق جدول 100 نقطة: توافق 4H/1H + قيادة BTC (30 نقطة)، RVOL > 1.3 وتموضع VWAP (20 نقطة)، "
+        "Order Block / FVG / Sweep / BOS-CHoCH (25 نقطة)، زخم RSI/MACD/ADX/Rejection (25 نقطة).\\n"
+        "اخصم 15 نقطة إذا كانت الصفقة تعاكس اتجاه BTC على 1H أو بعيدة عن VWAP بأكثر من 2.0% بدون سحب سيولة.\\n"
+        f"راجع performance_feedback (long_win_rate, short_win_rate, consecutive_losses): الحد الأدنى التكيفي الحالي هو {adaptive_min}/100. "
         f"إذا كان score أقل من {adaptive_min} فاجعل signal = WAIT.\\n"
         "ضع stop_loss خلف Swing Low/High مضافاً إليه 0.5 * ATR، واحسب TP1 (1:1.5) وTP2 (1:2.5) وTP3 (1:4).\\n"
-        "اكتب lesson_applied باللغة العربية لتوضيح كيف استفاد التحليل من نتائج الصفقات السابقة ومعدل النجاح.\\n"
+        "اكتب reason وlesson_applied بالعربية مع توضيح تأثير BTC وVWAP وسجل الأداء.\\n"
         "أرجع JSON فقط مطابقاً للمخطط."
     )
 
@@ -522,7 +737,40 @@ def analyze_with_gemini(
     if decision.score < adaptive_min:
         decision.signal = "WAIT"
 
-    sizing = calculate_position_sizing(decision.entry, decision.stop_loss)
+    if decision.signal in ("LONG", "SHORT"):
+        is_long = decision.signal == "LONG"
+        levels_valid = (
+            decision.stop_loss < decision.entry < decision.tp1 < decision.tp2 < decision.tp3
+            if is_long
+            else decision.tp3 < decision.tp2 < decision.tp1 < decision.entry < decision.stop_loss
+        )
+        risk_dist = abs(decision.entry - decision.stop_loss)
+        risk_pct_price = (risk_dist / decision.entry) * 100.0 if decision.entry > 0 else 0.0
+        rr_tp1 = abs(decision.tp1 - decision.entry) / risk_dist if risk_dist > 0 else 0.0
+        met_count = sum(1 for item in decision.confluence_checklist if item.met)
+        counter_4h = (
+            is_long
+            and h4["trend_bias"] == "BEARISH"
+            and m15["rsi_divergence"]["type"] != "BULLISH"
+            and m15["liquidity_sweep"]["type"] != "BULLISH_SWEEP"
+        ) or (
+            not is_long
+            and h4["trend_bias"] == "BULLISH"
+            and m15["rsi_divergence"]["type"] != "BEARISH"
+            and m15["liquidity_sweep"]["type"] != "BEARISH_SWEEP"
+        )
+        if (
+            not levels_valid
+            or risk_pct_price < 0.35
+            or risk_pct_price > 6.5
+            or rr_tp1 < 1.35
+            or (len(decision.confluence_checklist) >= 3 and met_count < 3)
+            or counter_4h
+        ):
+            logger.info("Conviction validator downgraded %s -> WAIT (R:R=%.2f, met=%d).", decision.signal, rr_tp1, met_count)
+            decision.signal = "WAIT"
+
+    sizing = calculate_position_sizing(decision.entry, decision.stop_loss, dyn_risk_pct)
     decision.risk_usd = sizing["risk_usd"]
     decision.position_size_zec = sizing["position_size_zec"]
     decision.position_value_usdt = sizing["position_value_usdt"]
@@ -574,7 +822,7 @@ def monitor_open_trades(exchange: ccxt.binance) -> None:
             journal["closed_trades"].append(trade)
             changed = True
             send_telegram_text(
-                f"{'🛡️ <b>إغلاق على نقطة الدخول بربح جزئي (BREAKEVEN_WIN)</b> (+0.5R)' if tp1_hit else '🛑 <b>تم ضرب وقف الخسارة (STOPPED_OUT)</b> (-1.0R)'} | {SYMBOL} @ <code>{live_price:.4f}</code>"
+                f"{'🛡️ <b>إغلاق محمي بربح جزئي (BREAKEVEN_WIN)</b> (+0.5R)' if tp1_hit else '🛑 <b>تم ضرب وقف الخسارة (STOPPED_OUT)</b> (-1.0R)'} | {SYMBOL} @ <code>{live_price:.4f}</code>"
             )
             post_to_dashboard_webhook({
                 "event": "TRADE_UPDATE",
@@ -631,7 +879,7 @@ def monitor_open_trades(exchange: ccxt.binance) -> None:
             changed = True
             send_telegram_text(
                 f"✅ <b>تحقق TP1 ({trade['tp1']:.4f})</b> | {SYMBOL}\\n"
-                f"🔒 تذكير: تم نقل وقف الخسارة إلى نقطة الدخول <b>BREAKEVEN</b> (<code>{trade['entry']:.4f}</code>)"
+                f"🔒 تم نقل وقف الخسارة إلى نقطة الدخول <b>BREAKEVEN</b> (<code>{trade['entry']:.4f}</code>)"
             )
             post_to_dashboard_webhook({
                 "event": "TRADE_UPDATE",
@@ -640,6 +888,37 @@ def monitor_open_trades(exchange: ccxt.binance) -> None:
                 "effective_stop_loss": trade["entry"],
                 "note": f"TP1 hit — SL moved to Breakeven @ {trade['entry']:.4f}",
             })
+        elif tp1_hit:
+            risk_dist = abs(trade["entry"] - trade["initial_stop_loss"])
+            if risk_dist > 0:
+                profit_floor = round(
+                    trade["entry"] + (0.5 * risk_dist) if is_long else trade["entry"] - (0.5 * risk_dist),
+                    4,
+                )
+                reached_two_r = (
+                    live_price >= trade["entry"] + (2.0 * risk_dist)
+                    if is_long
+                    else live_price <= trade["entry"] - (2.0 * risk_dist)
+                )
+                should_raise = (
+                    trade["effective_stop_loss"] < profit_floor
+                    if is_long
+                    else trade["effective_stop_loss"] > profit_floor
+                )
+                if reached_two_r and should_raise:
+                    trade["effective_stop_loss"] = profit_floor
+                    changed = True
+                    send_telegram_text(
+                        f"🔐 <b>تأمين ربح متحرك (+0.5R)</b> | {SYMBOL}\\n"
+                        f"📈 السعر تجاوز +2.0R — تم رفع وقف الخسارة إلى <code>{profit_floor:.4f}</code>"
+                    )
+                    post_to_dashboard_webhook({
+                        "event": "TRADE_UPDATE",
+                        "trade_id": trade["id"],
+                        "status": "TP1_HIT",
+                        "effective_stop_loss": profit_floor,
+                        "note": f"Trailing profit lock raised SL to +0.5R @ {profit_floor:.4f}",
+                    })
 
         remaining_open.append(trade)
 
@@ -673,10 +952,10 @@ def run_bot() -> None:
 
     perf_boot = compute_performance_and_threshold(load_journal())
     send_telegram_text(
-        f"🚀 <b>تم تشغيل بوت {SYMBOL} المؤسسي (Self-Learning)</b>\\n"
-        f"📊 نسبة النجاح: <b>{perf_boot['win_rate_pct']}%</b> | الحد الأدنى الحالي: <b>{perf_boot['adaptive_min_score']}/100</b>"
+        f"🚀 <b>تم تشغيل بوت {SYMBOL} المؤسسي الذكي (AI + BTC Guard)</b>\\n"
+        f"📊 نسبة النجاح: <b>{perf_boot['win_rate_pct']}%</b> | الحد المتكيف: <b>{perf_boot['adaptive_min_score']}/100</b>"
     )
-    logger.info("Self-learning ZEC/USDT bot started (threshold=%s).", perf_boot["adaptive_min_score"])
+    logger.info("Smart ZEC/USDT bot started (threshold=%s).", perf_boot["adaptive_min_score"])
 
     while True:
         try:
@@ -689,17 +968,20 @@ def run_bot() -> None:
             h4_sum = extract_timeframe_summary(df_4h)
             h1_sum = extract_timeframe_summary(df_1h)
             m15_sum = extract_timeframe_summary(df_15m)
+            btc_ctx = fetch_btc_context(exchange, m15_sum)
 
             candle_ts = m15_sum["candle_timestamp"]
             if candle_ts != last_processed_ts:
                 last_processed_ts = candle_ts
                 journal = load_journal()
-                perf = compute_performance_and_threshold(journal)
+                perf = compute_performance_and_threshold(journal, m15_sum["volatility_regime"])
                 adaptive_min = perf["adaptive_min_score"]
 
-                passed, reasons, blocked = check_hard_filters(m15_sum, h1_sum, h4_sum)
+                passed, reasons, blocked = check_hard_filters(m15_sum, h1_sum, h4_sum, btc_ctx)
                 if passed and not journal["open_trades"]:
-                    rec = analyze_with_gemini(gemini_client, m15_sum, h1_sum, h4_sum, reasons, perf)
+                    rec = analyze_with_gemini(
+                        gemini_client, m15_sum, h1_sum, h4_sum, btc_ctx, reasons, perf
+                    )
                     if rec.signal in ("LONG", "SHORT") and rec.score >= adaptive_min and last_alerted_ts != candle_ts:
                         checklist_txt = "\\n".join(
                             f"{'✅' if c.met else '▫️'} {c.label}: {c.points}/{c.max_points}"
@@ -707,9 +989,10 @@ def run_bot() -> None:
                         )
                         msg = (
                             f"{'🟢' if rec.signal == 'LONG' else '🔴'} <b>{rec.signal} | {SYMBOL} | Score {rec.score}/100</b> (الحد المتكيف: {adaptive_min})\\n"
-                            f"Macro (4H): <code>{rec.macro_trend}</code> | R:R <code>{rec.risk_reward_ratio}</code>\\n"
-                            f"Entry: <code>{rec.entry:.4f}</code> | SL: <code>{rec.stop_loss:.4f}</code>\\n"
-                            f"Size: <code>{rec.position_size_zec:.4f} ZEC</code> ($<code>{rec.position_value_usdt:.2f}</code> | Risk $<code>{rec.risk_usd:.2f}</code>)\\n"
+                            f"Macro (4H): <code>{rec.macro_trend}</code> | BTC 1H: <code>{btc_ctx['btc_trend_1h']}</code> | {m15_sum['structure_shift']}\\n"
+                            f"VWAP: <code>{m15_sum['vwap']:.2f}</code> ({m15_sum['vwap_distance_pct']:+.2f}%) | Regime: <code>{m15_sum['volatility_regime']}</code>\\n"
+                            f"Entry: <code>{rec.entry:.4f}</code> | SL: <code>{rec.stop_loss:.4f}</code> | R:R <code>{rec.risk_reward_ratio}</code>\\n"
+                            f"Size: <code>{rec.position_size_zec:.4f} ZEC</code> ($<code>{rec.position_value_usdt:.2f}</code> | Risk {perf['effective_risk_pct']}% = $<code>{rec.risk_usd:.2f}</code>)\\n"
                             f"TP1: <code>{rec.tp1:.4f}</code> | TP2: <code>{rec.tp2:.4f}</code> | TP3: <code>{rec.tp3:.4f}</code>\\n"
                             f"{checklist_txt}\\n"
                             f"🧠 {rec.reason}\\n"
@@ -813,7 +1096,7 @@ if __name__ == "__main__":
             Self-Learning SMC Bot & Journal Sync
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Includes trade_journal.json, Adaptive Min Score (85–92), BREAKEVEN_WIN, Liquidity Sweeps, and Telegram Auto-Dispatch
+            Includes BTC Shock Guard, Session VWAP, BOS/CHoCH, Bollinger Squeeze, Dynamic Risk, Trailing +0.5R Lock, and Telegram Auto-Dispatch
           </p>
         </div>
 

@@ -1,13 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { ShieldCheck, TrendingDown, TrendingUp } from 'lucide-react';
-import type { ManagedTrade, PerformanceStats, TelegramAlert } from '../types/trading';
+import { Download, ShieldCheck, TrendingDown, TrendingUp } from 'lucide-react';
+import { downloadCsvEndpoint } from '../utils/csvDownload';
+import type {
+  ManagedTrade,
+  MarketIntelligence,
+  PerformanceStats,
+  SignalDirection,
+  TelegramAlert,
+} from '../types/trading';
 
 interface ActiveTradeCardProps {
   activeTrade: ManagedTrade | null;
   tradesHistory: ManagedTrade[];
   performance: PerformanceStats;
+  marketIntelligence?: MarketIntelligence;
   livePrice: number;
   selectedAlert: TelegramAlert | null;
+  telegramPulse?: { active: boolean; signal: SignalDirection | null };
   onTradeUpdated: () => void;
 }
 
@@ -25,12 +34,38 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
   activeTrade,
   tradesHistory,
   performance,
+  marketIntelligence,
   livePrice,
   selectedAlert,
+  telegramPulse,
   onTradeUpdated,
 }) => {
   const [accountBalance, setAccountBalance] = useState<string>('1000');
-  const [riskPct, setRiskPct] = useState<string>('1.0');
+  const [riskPct, setRiskPct] = useState<string>(() =>
+    String(performance.effectiveRiskPct ?? 1.0)
+  );
+  const [exportingCsv, setExportingCsv] = useState<'metrics' | 'trades' | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const handleExportCsv = async (kind: 'metrics' | 'trades') => {
+    setExportingCsv(kind);
+    setExportError(null);
+    const stamp = new Date().toISOString().slice(0, 10);
+    try {
+      if (kind === 'metrics') {
+        await downloadCsvEndpoint(
+          '/api/export/trading-metrics.csv',
+          `zecpulse-trading-metrics-${stamp}.csv`
+        );
+      } else {
+        await downloadCsvEndpoint('/api/export/trades.csv', `zecpulse-trades-${stamp}.csv`);
+      }
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Unable to export CSV.');
+    } finally {
+      setExportingCsv(null);
+    }
+  };
   const [updatingStatus, setUpdatingStatus] = useState(false);
 
   const reference = activeTrade
@@ -106,25 +141,38 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
     }
   };
 
+  const pulseClass = telegramPulse?.active
+    ? telegramPulse.signal === 'SHORT'
+      ? 'dispatch-glow-card-rose border-rose-400/80'
+      : 'dispatch-glow-card-emerald border-emerald-400/80'
+    : 'border-slate-800/90';
+
   return (
     <section
       aria-label="Active trade management, position sizing, and performance"
-      className="bg-[#111723] border border-slate-800/90 rounded-lg overflow-hidden"
+      className={`bg-[#111723] border rounded-lg overflow-hidden transition-colors duration-300 ${pulseClass}`}
     >
       <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80">
         {/* Left: Active Trade & Lifecycle */}
         <div className="lg:col-span-5 p-5 flex flex-col justify-between gap-4">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h2 className="font-[family-name:var(--font-display)] text-base font-semibold text-slate-100">
-                Active Trade & Risk Manager
-              </h2>
+              <div className="flex items-center gap-2">
+                <h2 className="font-[family-name:var(--font-display)] text-base font-semibold text-slate-100">
+                  Active Trade & Risk Manager
+                </h2>
+                {telegramPulse?.active && (
+                  <span className="text-[11px] font-mono font-semibold text-emerald-300 whitespace-nowrap">
+                    · Telegram Sent
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-400 mt-0.5">
                 {activeTrade
-                  ? 'Live price monitoring with automatic Breakeven at TP1'
+                  ? 'Confirmed live position with Breakeven & +0.5R trailing lock'
                   : selectedAlert
-                    ? 'Previewing selected alert setup for sizing'
-                    : 'Waiting for next 85+ score institutional setup'}
+                    ? 'Previewing confirmed alert setup for sizing'
+                    : 'Waiting for next confirmed 88+ institutional setup'}
               </p>
             </div>
             {reference && (
@@ -133,7 +181,9 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
                   STATUS_LABELS[reference.status].colorClass
                 }`}
               >
-                {STATUS_LABELS[reference.status].text}
+                {activeTrade && marketIntelligence?.trailingProtected
+                  ? 'Trailing +0.5R Protected'
+                  : STATUS_LABELS[reference.status].text}
               </span>
             )}
           </div>
@@ -249,22 +299,27 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
               )}
             </>
           ) : (
-            <div className="py-6 text-xs text-slate-500">
-              No active trade open. Trigger a Test Alert or select a historical alert to calculate exact ZEC sizing.
+            <div className="py-6 text-xs text-slate-500 leading-relaxed">
+              No confirmed trade active. Setups passing the active {performance.adaptiveMinScore}+/100 gate and risk/data-integrity checks appear here and auto-dispatch to Telegram.
             </div>
           )}
         </div>
 
         {/* Middle: Automated Position Sizing Calculator */}
         <div className="lg:col-span-4 p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="font-[family-name:var(--font-display)] text-sm font-semibold text-slate-100">
               Position Sizing
             </h3>
-            <span className="inline-flex items-center gap-1 text-xs font-mono text-slate-400">
+            <button
+              type="button"
+              onClick={() => setRiskPct(String(performance.effectiveRiskPct))}
+              className="inline-flex items-center gap-1 text-xs font-mono text-amber-300 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Sync smart volatility & streak-adjusted risk"
+            >
               <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
-              Risk-Adjusted
-            </span>
+              Auto {performance.effectiveRiskPct.toFixed(2)}%
+            </button>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -280,12 +335,14 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
               />
             </label>
             <label className="block">
-              <span className="text-[11px] text-slate-400 block mb-1">Risk Per Trade (%)</span>
+              <span className="text-[11px] text-slate-400 block mb-1">
+                Risk Per Trade (%) · {marketIntelligence?.volatilityRegime ?? 'NORMAL'}
+              </span>
               <input
                 type="number"
                 min="0.1"
                 max="10"
-                step="0.25"
+                step="0.05"
                 value={riskPct}
                 onChange={(e) => setRiskPct(e.target.value)}
                 className="w-full px-3 py-1.5 text-xs font-mono tabular-nums bg-[#0B0F17] border border-slate-800 rounded-md text-slate-100 focus:outline-none focus:border-amber-500/60"
@@ -328,7 +385,7 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
             </div>
             <span
               className={`text-xs font-mono tabular-nums ${
-                performance.adaptiveMinScore > 85 ? 'text-amber-300' : 'text-slate-400'
+                performance.adaptiveMinScore > 88 ? 'text-amber-300' : 'text-slate-400'
               }`}
             >
               Min {performance.adaptiveMinScore}/100
@@ -357,7 +414,7 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
               <div className="text-[11px] text-slate-500">Gate Score</div>
               <div
                 className={`text-xl font-bold mt-0.5 ${
-                  performance.adaptiveMinScore > 85 ? 'text-amber-300' : 'text-slate-100'
+                  performance.adaptiveMinScore > 88 ? 'text-amber-300' : 'text-slate-100'
                 }`}
               >
                 {performance.adaptiveMinScore}
@@ -372,10 +429,41 @@ export const ActiveTradeCard: React.FC<ActiveTradeCardProps> = ({
               </span>
               <span>{tradesHistory.length} closed</span>
             </div>
+            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500">
+              <span>
+                Long WR {performance.longWinRate.toFixed(0)}% · Short WR {performance.shortWinRate.toFixed(0)}%
+              </span>
+              <span>Risk {performance.effectiveRiskPct.toFixed(2)}%</span>
+            </div>
             {tradesHistory.length > 0 && (
               <div className="text-[11px] font-mono tabular-nums text-slate-500 truncate">
                 Latest: {tradesHistory[0].signal} · {STATUS_LABELS[tradesHistory[0].status].text}
               </div>
+            )}
+            <div className="pt-2 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleExportCsv('metrics')}
+                disabled={exportingCsv !== null}
+                aria-label="Export trading metrics to CSV"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#0B0F17] hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3 h-3 text-amber-400" />
+                <span>{exportingCsv === 'metrics' ? 'Exporting...' : 'Metrics CSV'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportCsv('trades')}
+                disabled={exportingCsv !== null}
+                aria-label="Export trade history to CSV"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#0B0F17] hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3 h-3 text-amber-400" />
+                <span>{exportingCsv === 'trades' ? 'Exporting...' : 'Trades CSV'}</span>
+              </button>
+            </div>
+            {exportError && (
+              <p className="text-[11px] text-rose-300 leading-snug">{exportError}</p>
             )}
           </div>
         </div>

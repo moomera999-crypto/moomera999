@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowDownRight, ArrowUpRight, CheckCircle2, Circle, Search, Send, Target } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, CheckCircle2, Circle, Download, Search, Send, Target } from 'lucide-react';
+import { downloadCsvEndpoint } from '../utils/csvDownload';
 import type { SignalDirection, TelegramAlert, TimeframeSnapshot } from '../types/trading';
 
 interface AlertsPanelProps {
@@ -11,22 +12,35 @@ interface AlertsPanelProps {
   h4: TimeframeSnapshot;
   adaptiveMinScore?: number;
   onAlertCreated: (alert: TelegramAlert) => void;
+  onScanCompleted?: () => void;
 }
 
 export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   alerts,
   selectedAlertId,
   onSelectAlert,
-  m15,
-  h1,
-  h4,
-  adaptiveMinScore = 85,
+  adaptiveMinScore = 88,
   onAlertCreated,
+  onScanCompleted,
 }) => {
   const [filter, setFilter] = useState<'ALL' | SignalDirection>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [isPosting, setIsPosting] = useState(false);
-  const [postFeedback, setPostFeedback] = useState<string | null>(null);
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanFeedback, setScanFeedback] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+
+  const handleExportAlerts = async () => {
+    setIsExporting(true);
+    setScanFeedback(null);
+    const stamp = new Date().toISOString().slice(0, 10);
+    try {
+      await downloadCsvEndpoint('/api/export/alerts.csv', `zecpulse-alerts-${stamp}.csv`);
+    } catch (err) {
+      setScanFeedback(err instanceof Error ? err.message : 'Unable to export alerts CSV.');
+    } finally {
+      setIsExporting(false);
+    }
+  };
 
   const filteredAlerts = useMemo(() => {
     return alerts.filter((a) => {
@@ -44,101 +58,30 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     });
   }, [alerts, filter, searchQuery]);
 
-  const handleSimulateSignal = async () => {
-    setIsPosting(true);
-    setPostFeedback(null);
+  const handleLiveAiScan = async () => {
+    setIsScanning(true);
+    setScanFeedback(null);
     try {
-      const curr = m15.latestClosed;
-      const atr = curr.atr14 ?? Math.max(0.25, curr.close * 0.012);
-      const isBullish = h4.trendBias === 'BULLISH' || (curr.ema20 ?? curr.close) >= (curr.ema50 ?? curr.close);
-      const signal: SignalDirection = isBullish ? 'LONG' : 'SHORT';
-
-      const entry = Number(curr.close.toFixed(4));
-      const swingRef = signal === 'LONG' ? m15.swingLow30 - (0.5 * atr) : m15.swingHigh30 + (0.5 * atr);
-      const rawDist = Math.abs(entry - swingRef);
-      const risk = Math.min(2.5 * atr, Math.max(1.0 * atr, rawDist));
-
-      const stopLoss =
-        signal === 'LONG'
-          ? Number((entry - risk).toFixed(4))
-          : Number((entry + risk).toFixed(4));
-      const tp1 =
-        signal === 'LONG'
-          ? Number((entry + risk * 1.5).toFixed(4))
-          : Number((entry - risk * 1.5).toFixed(4));
-      const tp2 =
-        signal === 'LONG'
-          ? Number((entry + risk * 2.5).toFixed(4))
-          : Number((entry - risk * 2.5).toFixed(4));
-      const tp3 =
-        signal === 'LONG'
-          ? Number((entry + risk * 4.0).toFixed(4))
-          : Number((entry - risk * 4.0).toFixed(4));
-
-      const mtfMet = h4.trendBias === h1.trendBias && h4.trendBias !== 'NEUTRAL';
-      const rvolMet = curr.volumeRatio > 1.3;
-      const smcMet = m15.orderBlocks.length > 0 || m15.fvgs.length > 0 || m15.liquiditySweep.type !== 'NONE';
-      const adxVal = curr.adx14 ?? 23;
-      const momMet = adxVal > 22;
-
-      const score =
-        (mtfMet ? 30 : 22) +
-        (rvolMet ? 20 : 14) +
-        (smcMet ? 25 : 21) +
-        (momMet ? 22 : 18);
-
-      const checklist = [
-        { label: `توافق الاتجاه 4H (${h4.trendBias}) & 1H (${h1.trendBias})`, points: mtfMet ? 30 : 22, maxPoints: 30, met: mtfMet },
-        { label: `سيولة وفوليوم RVOL (${curr.volumeRatio.toFixed(2)}x)`, points: rvolMet ? 20 : 14, maxPoints: 20, met: rvolMet },
-        { label: `Order Block / FVG / Sweep`, points: smcMet ? 25 : 21, maxPoints: 25, met: smcMet },
-        { label: `زخم RSI/MACD + ADX (${adxVal.toFixed(1)})`, points: momMet ? 22 : 18, maxPoints: 25, met: momMet },
-      ];
-
-      const res = await fetch('/api/alerts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          signal,
-          entry,
-          stopLoss,
-          tp1,
-          tp2,
-          tp3,
-          score: Math.max(adaptiveMinScore, Math.min(98, score)),
-          adaptiveMinScore,
-          macroTrend: h4.trendBias,
-          riskRewardRatio: '1:1.5 / 1:2.5 / 1:4.0',
-          confluenceChecklist: checklist,
-          account_balance_usdt: 1000,
-          risk_per_trade_pct: 1.0,
-          rsi_14: curr.rsi14 ?? 50,
-          atr_14: atr,
-          adx_14: adxVal,
-          rvol: curr.volumeRatio,
-          h1_trend: h1.trendBias,
-          candleTimestamp: Date.now(),
-          source: 'manual_test',
-          forwardToTelegram: true,
-          lessonApplied: `تم اختبار الإشارة وفق العتبة المتكيفة الحالية (${adaptiveMinScore}/100) وتأكيد السيولة.`,
-          reason:
-            signal === 'LONG'
-              ? `إشارة مؤسسية عند ${entry.toFixed(2)} مع ستوب خلف القاع الرئيسي (${stopLoss.toFixed(2)}) وتوافق فريم 4H (${h4.trendBias}).`
-              : `إشارة بيع مؤسسية عند ${entry.toFixed(2)} مع ستوب خلف القمة الرئيسية (${stopLoss.toFixed(2)}) وتوافق فريم 4H (${h4.trendBias}).`,
-        }),
-      });
+      const res = await fetch('/api/bot/scan-now', { method: 'POST' });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to log alert');
-      onAlertCreated(data.alert);
-      onSelectAlert(data.alert);
-      setPostFeedback(
-        data.alert.telegramForwarded
-          ? 'Alert dispatched to Telegram and registered as Active Trade.'
-          : 'Alert registered as Active Trade (configure TELEGRAM_BOT_TOKEN in .env to forward).'
-      );
+      if (!res.ok) throw new Error(data.error || 'Live AI scan failed');
+
+      if (data.confirmed && data.alert) {
+        onAlertCreated(data.alert);
+        onSelectAlert(data.alert);
+        setScanFeedback(
+          data.alert.telegramForwarded
+            ? `Confirmed ${data.alert.signal} (${data.alert.score}/100) — dispatched to Telegram automatically.`
+            : `Confirmed ${data.alert.signal} (${data.alert.score}/100) — registered (check Telegram secrets/auto-dispatch).`
+        );
+      } else {
+        onScanCompleted?.();
+        setScanFeedback(data.note || 'No confirmed trade setup yet — holding WAIT.');
+      }
     } catch (err) {
-      setPostFeedback(err instanceof Error ? err.message : 'Unable to create test alert.');
+      setScanFeedback(err instanceof Error ? err.message : 'Unable to complete live AI scan.');
     } finally {
-      setIsPosting(false);
+      setIsScanning(false);
     }
   };
 
@@ -150,21 +93,33 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
       <div className="px-5 py-3.5 border-b border-slate-800/80 flex items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="font-[family-name:var(--font-display)] text-base font-semibold text-slate-100 truncate">
-            Recent Telegram Alerts
+            Confirmed Telegram Alerts
           </h2>
           <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
-            Adaptive Gate ≥ {adaptiveMinScore}/100 · Click signal to plot levels
+            Confirmed Gate ≥ {adaptiveMinScore}/100 · Auto-dispatches to Telegram
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleSimulateSignal}
-          disabled={isPosting}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-        >
-          <Send className="w-3.5 h-3.5 text-amber-400" />
-          <span>{isPosting ? 'Logging...' : 'Test Alert'}</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleExportAlerts}
+            disabled={isExporting}
+            aria-label="Export alert history to CSV"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#0B0F17] hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5 text-amber-400" />
+            <span>{isExporting ? 'CSV...' : 'CSV'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleLiveAiScan}
+            disabled={isScanning}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <Send className="w-3.5 h-3.5 text-amber-400" />
+            <span>{isScanning ? 'Scanning AI...' : 'Scan Live AI'}</span>
+          </button>
+        </div>
       </div>
 
       <div className="px-5 py-3 border-b border-slate-800/70 space-y-2.5">
@@ -203,17 +158,17 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
           </div>
         </div>
 
-        {postFeedback && (
-          <p className="text-xs text-amber-300/90 leading-relaxed">{postFeedback}</p>
+        {scanFeedback && (
+          <p className="text-xs text-amber-300/90 leading-relaxed">{scanFeedback}</p>
         )}
       </div>
 
       <div className="divide-y divide-slate-800/80 overflow-y-auto flex-1 max-h-[640px]">
         {filteredAlerts.length === 0 ? (
           <div className="px-5 py-12 text-center space-y-2">
-            <p className="text-sm font-medium text-slate-300">No matching alerts found</p>
-            <p className="text-xs text-slate-500">
-              Only institutional setups scoring 85/100 or higher pass the execution gate.
+            <p className="text-sm font-medium text-slate-300">No confirmed signals yet</p>
+            <p className="text-xs text-slate-500 leading-relaxed">
+              Only high-conviction setups scoring {adaptiveMinScore}+/100 that pass all MTF, volume, and BTC checks are shown here and sent to Telegram automatically.
             </p>
           </div>
         ) : (

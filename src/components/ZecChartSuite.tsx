@@ -229,7 +229,7 @@ export const ZecChartSuite: React.FC<ZecChartSuiteProps> = ({
             aria-label="Chart timeframe"
             className="flex items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg"
           >
-            {(['15m', '1h', '4h'] as Timeframe[]).map((tf) => (
+            {(['15m', '1h', '4h', '1d'] as Timeframe[]).map((tf) => (
               <button
                 key={tf}
                 type="button"
@@ -313,7 +313,11 @@ export const ZecChartSuite: React.FC<ZecChartSuiteProps> = ({
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             {snapshot.liquiditySweep.type !== 'NONE' && (
               <span className="text-amber-300">
-                {snapshot.liquiditySweep.type === 'BULLISH_SWEEP' ? 'SSL Sweep' : 'BSL Sweep'}
+                {snapshot.liquiditySweep.type === 'BULLISH_SWEEP'
+                  ? 'SSL Sweep'
+                  : snapshot.liquiditySweep.type === 'BEARISH_SWEEP'
+                    ? 'BSL Sweep'
+                    : 'Sweep Rejection'}
               </span>
             )}
             {overlays.ema20 && activeCandle.ema20 !== null && (
